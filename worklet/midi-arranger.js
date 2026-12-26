@@ -809,6 +809,18 @@ function transcribeToMidi(feats, drumE, drumO, grid, structure, beatChords, P) {
     s = e;
   }
 
+  if (P.volEq) {
+    // 音量のヒストグラム平滑化: 歌の音符を原曲での大きさ順に並べ、その順位で音量を決める
+    const voc = p1Notes.filter((n) => n.isVocal);
+    for (const n of voc) {
+      n.loud = 0;
+      const f0 = clamp(Math.round(slotFrame[n.startSlot]), 0, T - 1), f1 = clamp(Math.round(slotFrame[n.endSlot]), f0 + 1, T);
+      for (let t = f0; t < f1; t++) n.loud = Math.max(n.loud, feats[t].ve || 0);
+    }
+    voc.sort((a, b) => a.loud - b.loud);
+    voc.forEach((n, i) => { n.vel = Math.round(((5 + (9 * (i + 0.5)) / voc.length) * 127) / 14); });
+  }
+
   // ---------- Track 2: ベース (Triangle) ----------
   const bStates = new Array(T), bEmits = new Array(T);
   for (let t = 0; t < T; t++) {

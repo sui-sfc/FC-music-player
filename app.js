@@ -231,7 +231,7 @@ function getParams() {
     duty1: +$('duty1').value, duty2: +$('duty2').value, bassOctave: +$('bassOctave').value, bassPattern: $('bassPattern').value,
     mute, p2mode: $('p2mode').value, arpSpeed: +$('arpSpeed').value, arpRate: $('arpRate').value, arpPattern: $('arpPattern').value,
     attackBend: +$('attackBend').value, dutyEnv: $('dutyEnv').value, release: +$('release').value, harmVol: +$('harmVol').value, instCost: +$('instCost').value, kickTri: $('kickTri').checked, drumMode: $('drumMode').value,
-    melOctave: $('melOctave').value, melQuant: $('melQuant').checked, melNotes: $('melNotes').checked, lead: $('lead').checked,
+    melOctave: $('melOctave').value, melQuant: $('melQuant').checked, melNotes: $('melNotes').checked, volEq: $('volEq').checked, lead: $('lead').checked,
     pitchMode: $('pitchMode').value, accent: +$('accent').value, decay: +$('decay').value, chordCost: +$('chordCost').value, bassCost: +$('bassCost').value,
     hold: +$('hold').value, vocal: $('vocal').checked, voiceThr: +$('voiceThr').value, lookahead: +$('lookahead').value, noteCost: +$('noteCost').value, sens: +$('sens').value, drumSens: +$('drumSens').value, drumVol: +$('drumVol').value,
   };

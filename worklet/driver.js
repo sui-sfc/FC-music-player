@@ -169,7 +169,24 @@ const DRUMS_LAYER = {
   snare: { pri: 2, seq: [[3, 15], [4, 13], [5, 11], [6, 9], [6, 7], [7, 5], [7, 3], [8, 2]] },
 };
 
+// 音量のヒストグラム平滑化: 曲のこれまでの大きさの分布の中で何番目か (0..1) を返す。
+// 16 段階しかない音量を、曲ごとに端から端まで使うため
+class LevelCdf {
+  constructor() { this.h = new Float64Array(120); this.n = 0; }
+  _bin(db) { return clamp(Math.floor(db + 110), 0, 119); }
+  add(db) { for (let i = 0; i < 120; i++) this.h[i] *= 0.9997; this.n = this.n * 0.9997 + 1; this.h[this._bin(db)]++; } // 約 1 分で忘れる
+  rank(db) {
+    if (this.n < 30) return 0.6;
+    const b = this._bin(db);
+    let s = 0;
+    for (let i = 0; i < b; i++) s += this.h[i];
+    return (s + 0.5 * this.h[b]) / this.n;
+  }
+}
+const toDb = (p) => 10 * Math.log10(p + 1e-12);
+
 export const DEFAULT_PARAMS = {
+  volEq: true, // (聴き比べで G を採用) メロディの音量のヒストグラム平滑化: 原曲の強弱を 16 段階に広く割り当てる
   midiMode: true, // MIDI アレンジ風: 調に合うコード選び + 音符の区切り + 8分伴奏 + ドラムの拍揃え (歌・ベースの音は拍に待たせない)
   duty1: 1, // 25% (聴き比べで 50% より歌らしいと判断)
   duty2: 0, // 12.5% (矩形波 1 と音色を分けてメロディを立たせる)
@@ -296,6 +313,7 @@ export class Driver {
     this.mel.reset(); this.har.reset();
     this.frameNo = 0;
     this.vol = [0, 0];
+    this.cdfV = new LevelCdf(); this.cdfL = new LevelCdf();
     this.drum = null; this.drumPos = 0; this.drumGain = 1;
     this.hiWritten = [-1, -1, -1, -1];
     this.mask = 0;
@@ -702,6 +720,15 @@ export class Driver {
       }
     }
 
+    if (P.volEq && r.gate && melPitch >= 0) {
+      // 出だしの小さい所だけで決めないよう、この先 0.15 秒の一番大きい所で測る
+      const lv = (x) => (isLead ? toDb((x.leadC && x.leadC.length ? x.leadC[0].p : 0) * 1e-3) : toDb(x.ve || 0));
+      const cdf = isLead ? this.cdfL : this.cdfV;
+      let mx = -Infinity;
+      for (let i = 0; i < Math.min(9, q.length); i++) mx = Math.max(mx, lv(q[i]));
+      cdf.add(mx);
+      target = clamp(Math.round((5 + 9 * cdf.rank(mx)) * P.melodyVol), 0, 15);
+    }
     // 歌の広帯域振幅を軽く平滑化 (ビブラートによる細かな揺れを均し、本当の言葉の区切りだけを拾う)
     const rawVAmp = Math.sqrt(r.ve || 0);
     this.vAmpSm = this.vAmpSm > 0 ? this.vAmpSm * 0.6 + rawVAmp * 0.4 : rawVAmp;
