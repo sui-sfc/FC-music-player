@@ -1,0 +1,52 @@
+# GitHub Pages へ公開する (main に push すると自動デプロイ)
+# AI 解析用モデル (models/) は大きすぎるため含めない。内蔵解析だけで動作する
+name: Deploy to GitHub Pages
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: onnxruntime-web を取得
+        run: npm install --no-save --ignore-scripts --no-package-lock onnxruntime-web@$(node -p "require('./package.json').dependencies['onnxruntime-web']")
+      - name: サイトを組み立てる
+        run: |
+          mkdir -p _site/node_modules/onnxruntime-web
+          cp index.html app.js style.css rmvpe-worker.js demucs-worker.js README.md _site/
+          cp -r worklet _site/
+          mkdir -p _site/node_modules/onnxruntime-web/dist
+          cd node_modules/onnxruntime-web/dist
+          cp ort.wasm.min.mjs ort.webgpu.min.mjs ort-wasm-simd-threaded.mjs ort-wasm-simd-threaded.wasm \
+             ort-wasm-simd-threaded.asyncify.mjs ort-wasm-simd-threaded.asyncify.wasm ../../../_site/node_modules/onnxruntime-web/dist/
+          cd -
+          touch _site/.nojekyll
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
