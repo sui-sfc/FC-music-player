@@ -18,7 +18,7 @@ import { chromaFrom, chordEmits, decideChord, chordName, chordRoot, chordInterva
 import { DrumDetector, DRUM_DELAY, ONSET_DELAY } from './drums.js';
 import { BP_MIDI0 } from './basicpitch.js';
 import { buildDrumBank, DPCM_START_LEVEL } from './dpcm.js';
-import { TempoTracker, EnergyTracker, KeyTracker, arpTone } from './arranger.js';
+import { TempoTracker, EnergyTracker, KeyTracker, arpTone, calmTone } from './arranger.js';
 
 export const NOTE_LO = 28; // E1
 export const NOTE_HI = 100; // E7
@@ -169,12 +169,29 @@ const DRUMS_LAYER = {
   snare: { pri: 2, seq: [[3, 15], [4, 13], [5, 11], [6, 9], [6, 7], [7, 5], [7, 3], [8, 2]] },
 };
 
+// 音量のヒストグラム平滑化: 曲のこれまでの大きさの分布の中で何番目か (0..1) を返す。
+// 16 段階しかない音量を、曲ごとに端から端まで使うため
+class LevelCdf {
+  constructor() { this.h = new Float64Array(120); this.n = 0; }
+  _bin(db) { return clamp(Math.floor(db + 110), 0, 119); }
+  add(db) { for (let i = 0; i < 120; i++) this.h[i] *= 0.9997; this.n = this.n * 0.9997 + 1; this.h[this._bin(db)]++; } // 約 1 分で忘れる
+  rank(db) {
+    if (this.n < 30) return 0.6;
+    const b = this._bin(db);
+    let s = 0;
+    for (let i = 0; i < b; i++) s += this.h[i];
+    return (s + 0.5 * this.h[b]) / this.n;
+  }
+}
+const toDb = (p) => 10 * Math.log10(p + 1e-12);
+
 export const DEFAULT_PARAMS = {
-  midiMode: true, // MIDI アレンジ風: 調(スケール)吸着 + 拍グリッド同期 + 音符の区切り + 8分伴奏/ハイハット補完
+  volEq: true, // (聴き比べで G を採用) メロディの音量のヒストグラム平滑化: 原曲の強弱を 16 段階に広く割り当てる
+  midiMode: true, // MIDI アレンジ風: 調に合うコード選び + 音符の区切り + 8分伴奏 + ドラムの拍揃え (歌・ベースの音は拍に待たせない)
   duty1: 1, // 25% (聴き比べで 50% より歌らしいと判断)
   duty2: 0, // 12.5% (矩形波 1 と音色を分けてメロディを立たせる)
   mute: [false, false, false, false], // P1, P2, Tri, Noise
-  p2mode: 'auto', // 矩形波2: 'auto' 盛り上がりで切替 (静か = 控えめな8分伴奏, 普通 = 楽器の旋律/8分伴奏, サビ = 拍に合わせたアルペジオ) / 'inst' 楽器の旋律 / 'arp' コードのアルペジオ / 'harm' ハモリ / 'echo' メロディのエコー
+  p2mode: 'calm', // (聴き比べで E を採用) 矩形波2: 'calm' コードの音を 1 つ静かに伸ばす / 'auto' 盛り上がりで切替 (静か = 控えめな8分伴奏, 普通 = 楽器の旋律/8分伴奏, サビ = 拍に合わせたアルペジオ) / 'inst' 楽器の旋律 / 'arp' コードのアルペジオ / 'harm' ハモリ / 'echo' メロディのエコー
   instThr: 0.2, // 楽器の音として拾う Basic Pitch の確率の下限
   instPad: true, // 楽器の旋律が無い所はコードの構成音で補う
   instCost: 2.5, // 楽器の旋律の落ち着き (大きいほど音が変わりにくい)
@@ -190,7 +207,7 @@ export const DEFAULT_PARAMS = {
   echoDelay: 10, // エコーの遅れ (フレーム)
   bassOctave: 0,
   bassPattern: 'oct', // (聴き比べで G を採用) ベースの弾き方: 'follow' 原曲どおり / '8th' 8 分音符で刻む / 'oct' 8 分音符でオクターブを行き来 (テンポが分かるとき)
-  melQuant: false, // メロディの音の切り替えを 16 分音符の拍に揃える (midiMode OFF 時の個別スイッチ)
+  melQuant: false, // メロディの音の切り替えを 16 分音符の拍に揃える (聴き比べで不採用)
   bassFloor: 0, // これより低いベース音は 1 オクターブ上げる (MIDI 番号, 0 = しない)
   kickTri: true,
   hold: 2,
@@ -205,7 +222,9 @@ export const DEFAULT_PARAMS = {
   lead: true, // 歌の無い区間はリード楽器を矩形波1で鳴らす
   vocalPresence: 0.25, // RMVPE の確信度の平均がこれ未満なら歌ではなく楽器とみなす
   pitchMode: 'chip', // メロディの音程: 'chip' 半音に固定 + 伸ばした音にだけ一定のビブラート / 'snapvib' 半音に合わせて歌のビブラートは残す / 'snap' 半音のみ / 'raw' そのまま
-  minNote: 4, // chip: 新しい音に切り替えるのに必要な長さ (フレーム)
+  melNotes: true, // メロディを音符単位で決める: 先読み区間全体で「どの音符がいつ始まるか」を選ぶ (しゃくり・揺れで音が割れない)
+  noteChange: 5, // melNotes: 音符を切り替えるコスト。大きいほど短い音が減る
+  minNote: 3, // chip: 新しい音に切り替えるのに必要な長さ (フレーム)
   vibDelay: 18, // chip: 音の出だしからビブラートが始まるまで (フレーム)
   vibDepth: 0.15, // chip: ビブラートの深さ (半音)
   vibPeriod: 10, // chip: ビブラートの周期 (フレーム, 10 = 6Hz)
@@ -213,7 +232,7 @@ export const DEFAULT_PARAMS = {
   lookahead: 30, // 先読みフレーム数 (30 = 0.5 秒)。この分だけ出力が遅れる
   extThr: 0.1, // 外部 (RMVPE) の確信度がこれ以上なら歌っているとみなす
   noteCost: 1.5, // メロディの音符を切り替えるコスト。大きいほど音が落ち着く
-  chordCost: 3.0, // コードを切り替えるコスト
+  chordCost: 6.0, // コードを切り替えるコスト
   bassF0Thr: 0.3, // ベースの単音推定 (RMVPE) を使う確信度の下限
   bassF0W: 0.5, // ベースの単音推定の重み
   bassCost: 1.5, // ベースの音を切り替えるコスト
@@ -266,9 +285,8 @@ export class Driver {
     this.key = new KeyTracker(); // 曲の調 (スケール)
     this.level = 1; // 0 = 静か, 1 = 普通, 2 = サビ
     this.prevBeatInt = null;
-    this.prevMelQ16 = null; this.prevDrumQ16 = null; this.prevHatE8 = null; this.prevChordE8 = null; this.prevBassE8 = null;
+    this.prevMelQ16 = null; this.prevDrumQ16 = null; this.prevChordE8 = null;
     this.deferredDrum = null;
-    this.lockedBass = -1;
     this.anaN = 0; // 解析したフレーム数
     this.relLeft = 0; this.relVol = 0; this.prevV1 = 0; // 矩形波1 の音の終わり (リリース)
     this.artGap = 0; // MIDI 風の 1 フレーム音符区切り
@@ -295,6 +313,7 @@ export class Driver {
     this.mel.reset(); this.har.reset();
     this.frameNo = 0;
     this.vol = [0, 0];
+    this.cdfV = new LevelCdf(); this.cdfL = new LevelCdf();
     this.drum = null; this.drumPos = 0; this.drumGain = 1;
     this.hiWritten = [-1, -1, -1, -1];
     this.mask = 0;
@@ -588,6 +607,29 @@ export class Driver {
     return rec;
   }
 
+  // 先読み区間を音符の列として読み、今鳴らすべき音符を返す (-1 = 休符)。
+  // 音程のずれによる減点に上限を付けるので、しゃくり上げや一瞬の揺れでは音符が切り替わらない
+  _noteAt(q, candsOf, shift, cur, bias) {
+    const count = new Map();
+    for (const x of q) { const c = candsOf(x); if (c.length) { const n = Math.round(c[0].m + shift); count.set(n, (count.get(n) || 0) + 1); } }
+    const notes = [...count].filter(([, k]) => k >= 3).map(([n]) => n);
+    if (cur >= 0 && !notes.includes(cur)) notes.push(cur);
+    if (!notes.length) return -1;
+    const states = [...notes, -1];
+    const emits = q.map((x) => {
+      const c = candsOf(x);
+      if (!c.length) return states.map((n) => (n < 0 ? 0 : -0.8));
+      return states.map((n) => {
+        if (n < 0) return -1.5;
+        let best = -2.5;
+        for (const k of c) best = Math.max(best, k.e - c[0].e - (k.m + shift - n) ** 2 / 0.32);
+        return best + 0.5 * bias(n);
+      });
+    });
+    const cost = this.params.noteChange;
+    return states[viterbiFirst(q.map(() => states), emits, cur, (a, b) => (a === b ? 0 : a < 0 || b < 0 ? -cost * 0.6 : -cost))];
+  }
+
   // ============ 2. 出力 (先読みぶん遅れて実行。レジスタを書く) ============
   _render(r, q) {
     const P = this.params;
@@ -678,6 +720,15 @@ export class Driver {
       }
     }
 
+    if (P.volEq && r.gate && melPitch >= 0) {
+      // 出だしの小さい所だけで決めないよう、この先 0.15 秒の一番大きい所で測る
+      const lv = (x) => (isLead ? toDb((x.leadC && x.leadC.length ? x.leadC[0].p : 0) * 1e-3) : toDb(x.ve || 0));
+      const cdf = isLead ? this.cdfL : this.cdfV;
+      let mx = -Infinity;
+      for (let i = 0; i < Math.min(9, q.length); i++) mx = Math.max(mx, lv(q[i]));
+      cdf.add(mx);
+      target = clamp(Math.round((5 + 9 * cdf.rank(mx)) * P.melodyVol), 0, 15);
+    }
     // 歌の広帯域振幅を軽く平滑化 (ビブラートによる細かな揺れを均し、本当の言葉の区切りだけを拾う)
     const rawVAmp = Math.sqrt(r.ve || 0);
     this.vAmpSm = this.vAmpSm > 0 ? this.vAmpSm * 0.6 + rawVAmp * 0.4 : rawVAmp;
@@ -690,15 +741,22 @@ export class Driver {
       this.vAmpSm > this.prevVAmp * 1.04 &&
       melSal > this.melSalMin * 1.2;
 
+    const byNote = P.melNotes && P.pitchMode === 'chip';
+    let noteNow = -1;
+    if (byNote) {
+      noteNow = this._noteAt(q, isLead ? (x) => this._leadCands(x) : (x) => x.cands, isLead ? 0 : this.phraseShift || 0, this.chipNote, keyBias);
+      // 同じ音符の途中の短い途切れは鳴らし続ける
+      if (melPitch < 0 && noteNow >= 0 && noteNow === this.chipNote && this.vocalGap <= 8) { melPitch = noteNow; target = this.notePeak; }
+    }
     // 音程の整え方: 音符の中心を半音に合わせ、ビブラート (中心からのズレ) は残す
     let newNote = false, reArtic = false;
     const prevChip = this.chipNote;
-    const quantMel = (midi || P.melQuant) && q16 !== null;
+    const quantMel = P.melQuant && q16 !== null;
     const onMelQ16 = !quantMel || this.prevMelQ16 === null || q16 !== this.prevMelQ16;
     if (melPitch >= 0 && P.pitchMode === 'chip') {
       // ファミコン風: 音程は半音にぴったり固定。新しい音は、先読みで数フレーム続くと確認できたときだけ切り替える
       // (しゃくり上げ・音の間のすべり・ビブラートで細かい音が出ないように)。
-      // MIDI 風 ON 時は 16 分音符グリッド上で 1〜2 フレーム先読み吸着し、遅れずに拍へ揃える
+      // melQuant ON 時は 16 分音符グリッド上で 1〜2 フレーム先読み吸着し、遅れずに拍へ揃える
       const shift = isLead ? 0 : this.phraseShift || 0;
       const futureHas = (x, note) => {
         const list = isLead ? x.leadC : x.cands;
@@ -716,7 +774,7 @@ export class Driver {
       };
       let n = Math.round(melPitch);
       // 16 分グリッドの頭では 1〜2 フレーム先の音程変化も先取りして、もたつきなく拍に合わせる
-      if (midi && onMelQ16 && this.chipNote >= 0 && n === this.chipNote) {
+      if (quantMel && onMelQ16 && this.chipNote >= 0 && n === this.chipNote) {
         for (let la = 1; la <= 2 && la < q.length; la++) {
           const list = isLead ? q[la].leadC : q[la].cands;
           if (!list || !list.length) continue;
@@ -724,9 +782,10 @@ export class Driver {
           if (cand !== this.chipNote && sustained(cand, la)) { n = cand; break; }
         }
       }
+      if (byNote) n = noteNow >= 0 ? noteNow : this.chipNote >= 0 ? this.chipNote : n;
       if (this.chipNote < 0) { this.chipNote = n; newNote = true; this.melAge = 0; }
       else if (n !== this.chipNote && onMelQ16) {
-        if (sustained(n, 0)) { this.chipNote = n; newNote = true; this.melAge = 0; }
+        if (byNote || sustained(n, 0)) { this.chipNote = n; newNote = true; this.melAge = 0; }
       }
       this.melAge++;
       // 同音連打 (同じ音程で言葉を刻む歌・連打リフ) を検出して発音を区切る
@@ -907,6 +966,17 @@ export class Driver {
         }
       } else if (h2 < 0) this.padNote = -1;
       else this.padNote = h2;
+    } else if (p2mode === 'calm') {
+      // すっきり: コードの構成音を 1 つ、コードが変わるまで静かに伸ばす。歌とぶつかる音は避ける
+      if (hasChord && r.gate) {
+        if (chordId !== this.padChord || this.padNote < 0) {
+          this.padNote = calmTone(chordRoot(chordId), chordIntervals(chordId), this.padNote, mel);
+          this.padChord = chordId; this.instAge = 0;
+        }
+        this.instAge++;
+        h2 = this.padNote;
+        v2 = clamp(Math.round(8 * P.harmVol * (0.6 + 0.4 * Math.exp(-(this.instAge - 1) / 20))), 1, 15);
+      }
     } else if (p2mode === 'arp') {
       if (hasChord && r.gate) {
         // コードの構成音を arpLow 以上の音域に並べ、音型 (arpPattern) に沿って切り替える。
@@ -952,11 +1022,10 @@ export class Driver {
     }
 
     // ---------------- ノイズ (ドラム) ----------------
-    // MIDI 風: キック/スネアを 16 分音符グリッドに先読み吸着し、ドラム区間の 8 分裏表に軽いハイハットを補完する
+    // MIDI 風: キック/スネアを 16 分音符グリッドに先読み吸着する
     let activeHit = null;
     if (midi && q16 !== null) {
       const onDrumQ16 = this.prevDrumQ16 === null || q16 !== this.prevDrumQ16;
-      const onHatE8 = this.prevHatE8 === null || e8 !== this.prevHatE8;
       if (onDrumQ16) {
         const priOf = (h) => (h === 'kick' ? 3 : h === 'snare' ? 2 : h === 'hat' ? 1 : 0);
         let best = this.deferredDrum;
@@ -982,14 +1051,7 @@ export class Driver {
         }
         r._drumUsed = true;
       }
-      // ドラムが鳴っている場面 (level >= 1) では 8 分音符のハイハットを補って MIDI 打ち込みのビート感を保つ
-      if (onHatE8 && this.level >= 1 && r.gate && !P.mute[3]) {
-        const autoStr = (e8 & 1) ? 0.35 : 0.55;
-        if (!activeHit) activeHit = { hit: 'hat', strength: autoStr, hat: true, hatStrength: autoStr };
-        else if (activeHit.hit === 'kick' && !activeHit.hat) { activeHit.hat = true; activeHit.hatStrength = autoStr; }
-      }
       this.prevDrumQ16 = q16;
-      this.prevHatE8 = e8;
     } else if (r.hit) {
       activeHit = { hit: r.hit, strength: r.hitStrength ?? 1, hat: !!r.hat, hatStrength: r.hatStrength ?? 0 };
     }
@@ -1039,19 +1101,8 @@ export class Driver {
     const bemits = q.map((x) => [...x.bassC.map((c) => c.e + keyBias(c.m)), Math.log(0.25)]);
     const btrans = (a, b) => (a === b ? 0 : a < 0 || b < 0 ? -0.8 : -P.bassCost);
     const bj = viterbiFirst(bstates, bemits, this.bassState, btrans);
-    const rawBass = r.gate ? bstates[0][bj] : -1;
+    const bass = r.gate ? bstates[0][bj] : -1;
     const use8th = P.bassPattern !== 'follow' && beat !== null && this.level >= 1;
-    // MIDI 風: 8 分刻み中は 8 分音符の頭でベース音程を確定し、途中でフラつかないようにする
-    let bass = rawBass;
-    if (midi && use8th && e8 !== null) {
-      const onBassE8 = this.prevBassE8 === null || e8 !== this.prevBassE8;
-      if (onBassE8 || this.lockedBass < 0 || rawBass < 0) this.lockedBass = rawBass;
-      bass = this.lockedBass;
-      this.prevBassE8 = e8;
-    } else {
-      this.lockedBass = rawBass;
-      this.prevBassE8 = e8;
-    }
     // 同じ音を弾き直したところ (Basic Pitch の立ち上がり) は 1 フレーム切って発音を区切る (8 分刻み時は二重カットしない)
     let retrig = false;
     const bassOn = r.bp && (r.bp.bassOn || r.bp.onset);
