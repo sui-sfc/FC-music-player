@@ -170,7 +170,7 @@ const DRUMS_LAYER = {
 };
 
 export const DEFAULT_PARAMS = {
-  midiMode: true, // MIDI アレンジ風: 調(スケール)吸着 + 拍グリッド同期 + 音符の区切り + 8分伴奏/ハイハット補完
+  midiMode: true, // MIDI アレンジ風: 調に合うコード選び + 音符の区切り + 8分伴奏 + ドラムの拍揃え (歌・ベースの音は拍に待たせない)
   duty1: 1, // 25% (聴き比べで 50% より歌らしいと判断)
   duty2: 0, // 12.5% (矩形波 1 と音色を分けてメロディを立たせる)
   mute: [false, false, false, false], // P1, P2, Tri, Noise
@@ -190,7 +190,7 @@ export const DEFAULT_PARAMS = {
   echoDelay: 10, // エコーの遅れ (フレーム)
   bassOctave: 0,
   bassPattern: 'oct', // (聴き比べで G を採用) ベースの弾き方: 'follow' 原曲どおり / '8th' 8 分音符で刻む / 'oct' 8 分音符でオクターブを行き来 (テンポが分かるとき)
-  melQuant: false, // メロディの音の切り替えを 16 分音符の拍に揃える (midiMode OFF 時の個別スイッチ)
+  melQuant: false, // メロディの音の切り替えを 16 分音符の拍に揃える (聴き比べで不採用)
   bassFloor: 0, // これより低いベース音は 1 オクターブ上げる (MIDI 番号, 0 = しない)
   kickTri: true,
   hold: 2,
@@ -205,7 +205,7 @@ export const DEFAULT_PARAMS = {
   lead: true, // 歌の無い区間はリード楽器を矩形波1で鳴らす
   vocalPresence: 0.25, // RMVPE の確信度の平均がこれ未満なら歌ではなく楽器とみなす
   pitchMode: 'chip', // メロディの音程: 'chip' 半音に固定 + 伸ばした音にだけ一定のビブラート / 'snapvib' 半音に合わせて歌のビブラートは残す / 'snap' 半音のみ / 'raw' そのまま
-  minNote: 4, // chip: 新しい音に切り替えるのに必要な長さ (フレーム)
+  minNote: 3, // chip: 新しい音に切り替えるのに必要な長さ (フレーム)
   vibDelay: 18, // chip: 音の出だしからビブラートが始まるまで (フレーム)
   vibDepth: 0.15, // chip: ビブラートの深さ (半音)
   vibPeriod: 10, // chip: ビブラートの周期 (フレーム, 10 = 6Hz)
@@ -266,9 +266,8 @@ export class Driver {
     this.key = new KeyTracker(); // 曲の調 (スケール)
     this.level = 1; // 0 = 静か, 1 = 普通, 2 = サビ
     this.prevBeatInt = null;
-    this.prevMelQ16 = null; this.prevDrumQ16 = null; this.prevHatE8 = null; this.prevChordE8 = null; this.prevBassE8 = null;
+    this.prevMelQ16 = null; this.prevDrumQ16 = null; this.prevChordE8 = null;
     this.deferredDrum = null;
-    this.lockedBass = -1;
     this.anaN = 0; // 解析したフレーム数
     this.relLeft = 0; this.relVol = 0; this.prevV1 = 0; // 矩形波1 の音の終わり (リリース)
     this.artGap = 0; // MIDI 風の 1 フレーム音符区切り
@@ -693,12 +692,12 @@ export class Driver {
     // 音程の整え方: 音符の中心を半音に合わせ、ビブラート (中心からのズレ) は残す
     let newNote = false, reArtic = false;
     const prevChip = this.chipNote;
-    const quantMel = (midi || P.melQuant) && q16 !== null;
+    const quantMel = P.melQuant && q16 !== null;
     const onMelQ16 = !quantMel || this.prevMelQ16 === null || q16 !== this.prevMelQ16;
     if (melPitch >= 0 && P.pitchMode === 'chip') {
       // ファミコン風: 音程は半音にぴったり固定。新しい音は、先読みで数フレーム続くと確認できたときだけ切り替える
       // (しゃくり上げ・音の間のすべり・ビブラートで細かい音が出ないように)。
-      // MIDI 風 ON 時は 16 分音符グリッド上で 1〜2 フレーム先読み吸着し、遅れずに拍へ揃える
+      // melQuant ON 時は 16 分音符グリッド上で 1〜2 フレーム先読み吸着し、遅れずに拍へ揃える
       const shift = isLead ? 0 : this.phraseShift || 0;
       const futureHas = (x, note) => {
         const list = isLead ? x.leadC : x.cands;
@@ -716,7 +715,7 @@ export class Driver {
       };
       let n = Math.round(melPitch);
       // 16 分グリッドの頭では 1〜2 フレーム先の音程変化も先取りして、もたつきなく拍に合わせる
-      if (midi && onMelQ16 && this.chipNote >= 0 && n === this.chipNote) {
+      if (quantMel && onMelQ16 && this.chipNote >= 0 && n === this.chipNote) {
         for (let la = 1; la <= 2 && la < q.length; la++) {
           const list = isLead ? q[la].leadC : q[la].cands;
           if (!list || !list.length) continue;
@@ -952,11 +951,10 @@ export class Driver {
     }
 
     // ---------------- ノイズ (ドラム) ----------------
-    // MIDI 風: キック/スネアを 16 分音符グリッドに先読み吸着し、ドラム区間の 8 分裏表に軽いハイハットを補完する
+    // MIDI 風: キック/スネアを 16 分音符グリッドに先読み吸着する
     let activeHit = null;
     if (midi && q16 !== null) {
       const onDrumQ16 = this.prevDrumQ16 === null || q16 !== this.prevDrumQ16;
-      const onHatE8 = this.prevHatE8 === null || e8 !== this.prevHatE8;
       if (onDrumQ16) {
         const priOf = (h) => (h === 'kick' ? 3 : h === 'snare' ? 2 : h === 'hat' ? 1 : 0);
         let best = this.deferredDrum;
@@ -982,14 +980,7 @@ export class Driver {
         }
         r._drumUsed = true;
       }
-      // ドラムが鳴っている場面 (level >= 1) では 8 分音符のハイハットを補って MIDI 打ち込みのビート感を保つ
-      if (onHatE8 && this.level >= 1 && r.gate && !P.mute[3]) {
-        const autoStr = (e8 & 1) ? 0.35 : 0.55;
-        if (!activeHit) activeHit = { hit: 'hat', strength: autoStr, hat: true, hatStrength: autoStr };
-        else if (activeHit.hit === 'kick' && !activeHit.hat) { activeHit.hat = true; activeHit.hatStrength = autoStr; }
-      }
       this.prevDrumQ16 = q16;
-      this.prevHatE8 = e8;
     } else if (r.hit) {
       activeHit = { hit: r.hit, strength: r.hitStrength ?? 1, hat: !!r.hat, hatStrength: r.hatStrength ?? 0 };
     }
@@ -1039,19 +1030,8 @@ export class Driver {
     const bemits = q.map((x) => [...x.bassC.map((c) => c.e + keyBias(c.m)), Math.log(0.25)]);
     const btrans = (a, b) => (a === b ? 0 : a < 0 || b < 0 ? -0.8 : -P.bassCost);
     const bj = viterbiFirst(bstates, bemits, this.bassState, btrans);
-    const rawBass = r.gate ? bstates[0][bj] : -1;
+    const bass = r.gate ? bstates[0][bj] : -1;
     const use8th = P.bassPattern !== 'follow' && beat !== null && this.level >= 1;
-    // MIDI 風: 8 分刻み中は 8 分音符の頭でベース音程を確定し、途中でフラつかないようにする
-    let bass = rawBass;
-    if (midi && use8th && e8 !== null) {
-      const onBassE8 = this.prevBassE8 === null || e8 !== this.prevBassE8;
-      if (onBassE8 || this.lockedBass < 0 || rawBass < 0) this.lockedBass = rawBass;
-      bass = this.lockedBass;
-      this.prevBassE8 = e8;
-    } else {
-      this.lockedBass = rawBass;
-      this.prevBassE8 = e8;
-    }
     // 同じ音を弾き直したところ (Basic Pitch の立ち上がり) は 1 フレーム切って発音を区切る (8 分刻み時は二重カットしない)
     let retrig = false;
     const bassOn = r.bp && (r.bp.bassOn || r.bp.onset);
