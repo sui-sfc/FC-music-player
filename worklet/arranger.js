@@ -216,6 +216,19 @@ export class KeyTracker {
   }
 }
 
+// ---------------- すっきりした伴奏 ----------------
+// コードの構成音から、伸ばしておく 1 音 (E3〜G4) を選ぶ。
+// 直前の音に近く、歌 (mel) と同音・半音でぶつからず、なるべくルート以外の音
+export function calmTone(rootPc, intervals, prev, mel) {
+  const root = 48 + rootPc;
+  const score = (t) => Math.abs(t - (prev >= 0 ? prev : 60))
+    + (mel >= 0 && [0, 1, 11].includes(Math.abs(t - mel) % 12) ? 6 : 0)
+    + ((t - root) % 12 === 0 ? 1.5 : 0);
+  return [0, 12].flatMap((o) => intervals.map((d) => root + d + o))
+    .filter((t) => t >= 52 && t <= 67)
+    .reduce((a, b) => (score(b) < score(a) ? b : a));
+}
+
 // ---------------- アルペジオ ----------------
 export const ARP_PATTERNS = {
   up: [0, 1, 2],

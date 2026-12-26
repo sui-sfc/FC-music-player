@@ -18,7 +18,7 @@ import { chromaFrom, chordEmits, decideChord, chordName, chordRoot, chordInterva
 import { DrumDetector, DRUM_DELAY, ONSET_DELAY } from './drums.js';
 import { BP_MIDI0 } from './basicpitch.js';
 import { buildDrumBank, DPCM_START_LEVEL } from './dpcm.js';
-import { TempoTracker, EnergyTracker, KeyTracker, arpTone } from './arranger.js';
+import { TempoTracker, EnergyTracker, KeyTracker, arpTone, calmTone } from './arranger.js';
 
 export const NOTE_LO = 28; // E1
 export const NOTE_HI = 100; // E7
@@ -174,7 +174,7 @@ export const DEFAULT_PARAMS = {
   duty1: 1, // 25% (聴き比べで 50% より歌らしいと判断)
   duty2: 0, // 12.5% (矩形波 1 と音色を分けてメロディを立たせる)
   mute: [false, false, false, false], // P1, P2, Tri, Noise
-  p2mode: 'auto', // 矩形波2: 'auto' 盛り上がりで切替 (静か = 控えめな8分伴奏, 普通 = 楽器の旋律/8分伴奏, サビ = 拍に合わせたアルペジオ) / 'inst' 楽器の旋律 / 'arp' コードのアルペジオ / 'harm' ハモリ / 'echo' メロディのエコー
+  p2mode: 'calm', // (聴き比べで E を採用) 矩形波2: 'calm' コードの音を 1 つ静かに伸ばす / 'auto' 盛り上がりで切替 (静か = 控えめな8分伴奏, 普通 = 楽器の旋律/8分伴奏, サビ = 拍に合わせたアルペジオ) / 'inst' 楽器の旋律 / 'arp' コードのアルペジオ / 'harm' ハモリ / 'echo' メロディのエコー
   instThr: 0.2, // 楽器の音として拾う Basic Pitch の確率の下限
   instPad: true, // 楽器の旋律が無い所はコードの構成音で補う
   instCost: 2.5, // 楽器の旋律の落ち着き (大きいほど音が変わりにくい)
@@ -205,6 +205,8 @@ export const DEFAULT_PARAMS = {
   lead: true, // 歌の無い区間はリード楽器を矩形波1で鳴らす
   vocalPresence: 0.25, // RMVPE の確信度の平均がこれ未満なら歌ではなく楽器とみなす
   pitchMode: 'chip', // メロディの音程: 'chip' 半音に固定 + 伸ばした音にだけ一定のビブラート / 'snapvib' 半音に合わせて歌のビブラートは残す / 'snap' 半音のみ / 'raw' そのまま
+  melNotes: true, // メロディを音符単位で決める: 先読み区間全体で「どの音符がいつ始まるか」を選ぶ (しゃくり・揺れで音が割れない)
+  noteChange: 5, // melNotes: 音符を切り替えるコスト。大きいほど短い音が減る
   minNote: 3, // chip: 新しい音に切り替えるのに必要な長さ (フレーム)
   vibDelay: 18, // chip: 音の出だしからビブラートが始まるまで (フレーム)
   vibDepth: 0.15, // chip: ビブラートの深さ (半音)
@@ -213,7 +215,7 @@ export const DEFAULT_PARAMS = {
   lookahead: 30, // 先読みフレーム数 (30 = 0.5 秒)。この分だけ出力が遅れる
   extThr: 0.1, // 外部 (RMVPE) の確信度がこれ以上なら歌っているとみなす
   noteCost: 1.5, // メロディの音符を切り替えるコスト。大きいほど音が落ち着く
-  chordCost: 3.0, // コードを切り替えるコスト
+  chordCost: 6.0, // コードを切り替えるコスト
   bassF0Thr: 0.3, // ベースの単音推定 (RMVPE) を使う確信度の下限
   bassF0W: 0.5, // ベースの単音推定の重み
   bassCost: 1.5, // ベースの音を切り替えるコスト
@@ -587,6 +589,29 @@ export class Driver {
     return rec;
   }
 
+  // 先読み区間を音符の列として読み、今鳴らすべき音符を返す (-1 = 休符)。
+  // 音程のずれによる減点に上限を付けるので、しゃくり上げや一瞬の揺れでは音符が切り替わらない
+  _noteAt(q, candsOf, shift, cur, bias) {
+    const count = new Map();
+    for (const x of q) { const c = candsOf(x); if (c.length) { const n = Math.round(c[0].m + shift); count.set(n, (count.get(n) || 0) + 1); } }
+    const notes = [...count].filter(([, k]) => k >= 3).map(([n]) => n);
+    if (cur >= 0 && !notes.includes(cur)) notes.push(cur);
+    if (!notes.length) return -1;
+    const states = [...notes, -1];
+    const emits = q.map((x) => {
+      const c = candsOf(x);
+      if (!c.length) return states.map((n) => (n < 0 ? 0 : -0.8));
+      return states.map((n) => {
+        if (n < 0) return -1.5;
+        let best = -2.5;
+        for (const k of c) best = Math.max(best, k.e - c[0].e - (k.m + shift - n) ** 2 / 0.32);
+        return best + 0.5 * bias(n);
+      });
+    });
+    const cost = this.params.noteChange;
+    return states[viterbiFirst(q.map(() => states), emits, cur, (a, b) => (a === b ? 0 : a < 0 || b < 0 ? -cost * 0.6 : -cost))];
+  }
+
   // ============ 2. 出力 (先読みぶん遅れて実行。レジスタを書く) ============
   _render(r, q) {
     const P = this.params;
@@ -689,6 +714,13 @@ export class Driver {
       this.vAmpSm > this.prevVAmp * 1.04 &&
       melSal > this.melSalMin * 1.2;
 
+    const byNote = P.melNotes && P.pitchMode === 'chip';
+    let noteNow = -1;
+    if (byNote) {
+      noteNow = this._noteAt(q, isLead ? (x) => this._leadCands(x) : (x) => x.cands, isLead ? 0 : this.phraseShift || 0, this.chipNote, keyBias);
+      // 同じ音符の途中の短い途切れは鳴らし続ける
+      if (melPitch < 0 && noteNow >= 0 && noteNow === this.chipNote && this.vocalGap <= 8) { melPitch = noteNow; target = this.notePeak; }
+    }
     // 音程の整え方: 音符の中心を半音に合わせ、ビブラート (中心からのズレ) は残す
     let newNote = false, reArtic = false;
     const prevChip = this.chipNote;
@@ -723,9 +755,10 @@ export class Driver {
           if (cand !== this.chipNote && sustained(cand, la)) { n = cand; break; }
         }
       }
+      if (byNote) n = noteNow >= 0 ? noteNow : this.chipNote >= 0 ? this.chipNote : n;
       if (this.chipNote < 0) { this.chipNote = n; newNote = true; this.melAge = 0; }
       else if (n !== this.chipNote && onMelQ16) {
-        if (sustained(n, 0)) { this.chipNote = n; newNote = true; this.melAge = 0; }
+        if (byNote || sustained(n, 0)) { this.chipNote = n; newNote = true; this.melAge = 0; }
       }
       this.melAge++;
       // 同音連打 (同じ音程で言葉を刻む歌・連打リフ) を検出して発音を区切る
@@ -906,6 +939,17 @@ export class Driver {
         }
       } else if (h2 < 0) this.padNote = -1;
       else this.padNote = h2;
+    } else if (p2mode === 'calm') {
+      // すっきり: コードの構成音を 1 つ、コードが変わるまで静かに伸ばす。歌とぶつかる音は避ける
+      if (hasChord && r.gate) {
+        if (chordId !== this.padChord || this.padNote < 0) {
+          this.padNote = calmTone(chordRoot(chordId), chordIntervals(chordId), this.padNote, mel);
+          this.padChord = chordId; this.instAge = 0;
+        }
+        this.instAge++;
+        h2 = this.padNote;
+        v2 = clamp(Math.round(8 * P.harmVol * (0.6 + 0.4 * Math.exp(-(this.instAge - 1) / 20))), 1, 15);
+      }
     } else if (p2mode === 'arp') {
       if (hasChord && r.gate) {
         // コードの構成音を arpLow 以上の音域に並べ、音型 (arpPattern) に沿って切り替える。

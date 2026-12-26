@@ -14,6 +14,7 @@ import { APU, CPU_CLOCK, FRAME_RATE } from './apu.js';
 import { FFT } from './fft.js';
 import { Salience, NOTE_LO, NOTE_HI, noteFreq, pulsePeriod, triPeriod, DEFAULT_PARAMS } from './driver.js';
 import { BP_MIDI0 } from './basicpitch.js';
+import { calmTone } from './arranger.js';
 import { buildDrumBank, DPCM_START_LEVEL } from './dpcm.js';
 
 const VOCAL_LO = 45; // A2
@@ -884,7 +885,22 @@ function transcribeToMidi(feats, drumE, drumO, grid, structure, beatChords, P) {
   const p2Notes = [];
   const ARP_PAT = { up: [0, 1, 2], down: [2, 1, 0], updown: [0, 1, 2, 1], up8: [0, 1, 2, 3], '1535': [0, 2, 1, 2] };
 
-  for (let bar = 0; bar < numBars; bar++) {
+  if (P.p2mode === 'calm') {
+    // すっきり: コードが変わるまで構成音を 1 つ伸ばす
+    let prev = -1;
+    for (let b = 0; b < totalBeats; ) {
+      const cid = beatChords[b];
+      let e = b + 1;
+      while (e < totalBeats && beatChords[e] === cid) e++;
+      if (cid >= 0 && cid < N_RICH) {
+        prev = calmTone(richChordRoot(cid), richChordIv(cid), prev, melSlotNote[b * 4] ?? -1);
+        p2Notes.push({ startSlot: b * 4, endSlot: Math.min(numSlots, e * 4), startBeat: b, endBeat: e, note: prev, vel: 84 });
+      }
+      b = e;
+    }
+  }
+
+  for (let bar = 0; bar < numBars && P.p2mode !== 'calm'; bar++) {
     const sec = barSec[bar];
     const sBar0 = bar * 16, sBar1 = Math.min(numSlots, (bar + 1) * 16);
     // この小節のメロディ平均音高 (伴奏がメロディより上に出ないよう調整するため)
